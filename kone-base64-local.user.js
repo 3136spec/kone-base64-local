@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kone Base64 Local
 // @namespace    https://github.com/3136spec
-// @version      1.0.0
+// @version      1.0.1
 // @description  Preview Base64 text on kone.gg locally, without opening decoded links.
 // @match        https://kone.gg/*
 // @run-at       document-idle
@@ -42,13 +42,31 @@
     }
   }
 
+  // Preserve rendered line breaks in Kone's rich-text paragraphs.
+  function lineText(nodes) {
+    const inline = 'span,b,strong,i,em,u,s,strike,mark,small,sub,sup,code';
+    function read(node) {
+      if (node.nodeType === Node.TEXT_NODE) return node.data;
+      if (node.nodeType === Node.COMMENT_NODE) return '';
+      if (!(node instanceof Element) || owned.has(node)) return '';
+      if (node.matches(skip)) return '\uFFFD';
+      if (node.tagName === 'BR') return '\n';
+      if (!node.matches(inline)) return '\uFFFD';
+      return Array.from(node.childNodes, read).join('');
+    }
+    return Array.from(nodes, read).join('');
+  }
+
+  const richBlock = '.tiptap p,.tiptap li,.tiptap pre,.tiptap blockquote,.tiptap td';
   function annotate(el) {
     if (!el.isConnected || !el.matches(blocks) || owned.has(el)) return;
     const old = labels.get(el);
     const nodes = Array.from(el.childNodes).filter(n => n !== old?.badge);
-    const eligible = !el.closest(skip) && nodes.length > 0 &&
-      nodes.every(n => n.nodeType === Node.TEXT_NODE);
-    const original = eligible ? nodes.map(n => n.data).join('') : '';
+    const paragraph = el.closest(richBlock);
+    const original = el.closest(skip) || (paragraph && paragraph !== el) ? '' :
+      paragraph ? lineText(nodes) :
+        nodes.every(n => n.nodeType === Node.TEXT_NODE || n.nodeType === Node.COMMENT_NODE) ?
+          nodes.map(n => n.nodeType === Node.TEXT_NODE ? n.data : '').join('') : '';
     if (old?.original === original && old.badge.parentNode === el) return;
     old?.badge.remove();
     labels.delete(el);
@@ -56,6 +74,7 @@
     const decoded = original.split(/\r?\n/).map(decode).filter(Boolean);
     if (!decoded.length) return;
     const badge = document.createElement('span');
+    badge.dataset.koneBase64Preview = '';
     badge.style.cssText = 'display:block;margin:.3em 0;padding:.25em .5em;border-inline-start:3px solid currentColor;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate';
     badge.setAttribute('dir', 'auto');
     // The output is intentionally text, never HTML or an automatic link.
@@ -76,11 +95,12 @@
   new MutationObserver(records => {
     for (const record of records) {
       if (record.type === 'characterData') {
-        if (record.target.parentElement) annotate(record.target.parentElement);
+        const parent = record.target.parentElement;
+        if (parent && !owned.has(parent)) annotate(parent.closest(richBlock) ?? parent);
       } else if (record.target instanceof Element && !owned.has(record.target)) {
         const changes = [...record.addedNodes, ...record.removedNodes];
         if (changes.length && changes.every(n => owned.has(n))) continue;
-        annotate(record.target);
+        annotate(record.target.closest(richBlock) ?? record.target);
         for (const node of record.addedNodes) scan(node);
       }
     }
