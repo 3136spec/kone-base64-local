@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Kiosk Share Helper (local)
 // @namespace    local.kiosk-share-helper
-// @version      1.0.1
-// @description  Confirm the ready notice and enter an explicitly saved password for this exact share.
+// @version      1.1.0
+// @description  Fill a locally saved common password or open an explicitly registered share.
 // @match        https://kio.ac/c/*
 // @noframes
 // @run-at       document-idle
@@ -21,7 +21,9 @@
   const path = () => location.pathname.replace(/\/$/, '');
   const startedAt = path();
   const key = 'share:' + startedAt;
-  let password = GM_getValue(key, '');
+  const commonKey = 'common-share-password';
+  let sharePassword = GM_getValue(key, '');
+  let commonPassword = GM_getValue(commonKey, '');
   let prepared = null;
   let submitted = false;
   const dismissed = new WeakSet();
@@ -31,15 +33,29 @@
     const value = prompt('이 Kiosk 링크에만 사용할 비밀번호를 입력하세요.');
     if (!value) return;
     GM_setValue(key, value);
-    password = value;
+    sharePassword = value;
     prepared = null;
     submitted = false;
     step();
   });
   GM_registerMenuCommand('이 링크의 비밀번호 삭제', () => {
     GM_deleteValue(key);
-    password = '';
+    sharePassword = '';
     prepared = null;
+  });
+
+  GM_registerMenuCommand('공유 페이지 공통 비밀번호 설정', () => {
+    if (path() !== startedAt) return;
+    const value = prompt('공유 페이지에서 자동 입력할 공통 비밀번호를 입력하세요.');
+    if (!value) return;
+    GM_setValue(commonKey, value);
+    commonPassword = value;
+    prepared = null;
+    step();
+  });
+  GM_registerMenuCommand('공유 페이지 공통 비밀번호 삭제', () => {
+    GM_deleteValue(commonKey);
+    commonPassword = '';
   });
 
   function dialog(label) {
@@ -62,6 +78,7 @@
   }
 
   function step() {
+    const password = sharePassword || commonPassword;
     if (!password || submitted || path() !== startedAt) return;
     const notice = dialog('애드블록 감지됨');
     if (notice) {
@@ -88,7 +105,7 @@
       }
     }
     const button = confirmButton(gate);
-    if (field.value === password && enabled(button)) {
+    if (sharePassword && field.value === password && enabled(button)) {
       submitted = true; // At most one attempt per page, unless explicitly reset in the menu.
       button.click();
     }
