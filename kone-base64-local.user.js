@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kone Base64 Local
 // @namespace    https://github.com/3136spec
-// @version      1.1.0
+// @version      1.2.0
 // @description  Decode Base64 in place on kone.gg and link valid HTTPS URLs.
 // @match        https://kone.gg/*
 // @run-at       document-idle
@@ -101,6 +101,23 @@
     return node;
   }
 
+  function* candidates(line) {
+    const trimmed = line.trim();
+    const whole = trimmed ? decode(trimmed) : '';
+    if (whole) {
+      yield {index: line.indexOf(trimmed), length: trimmed.length, decoded: whole};
+      return;
+    }
+    // Skip existing URLs, then evaluate whole tokens (not slices of longer words).
+    const tokens = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s<>"'\ufffd]+|[a-z0-9+/_=-]+/gi;
+    for (const m of line.matchAll(tokens)) {
+      const token = m[0];
+      if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(token)) continue;
+      const decoded = decode(token);
+      if (decoded) yield {index: m.index, length: token.length, decoded};
+    }
+  }
+
   function annotate(el) {
     if (!el.isConnected || !el.matches(blocks) || owned.has(el) || el.closest(skip)) return;
     const paragraph = el.closest(richBlock);
@@ -111,17 +128,15 @@
     let offset = 0;
     let idx = 0;
     for (const line of value.split('\n')) {
-      const trimmed = line.trim();
-      const decoded = trimmed ? decode(trimmed) : '';
-      if (decoded) {
-        const start = offset + line.indexOf(trimmed);
-        const end = start + trimmed.length - 1;
+      for (const match of candidates(line)) {
+        const start = offset + match.index;
+        const end = start + match.length - 1;
         while (idx < segments.length && segments[idx].end <= start) idx++;
         const a = segments[idx];
         while (idx < segments.length && segments[idx].end <= end) idx++;
         const b = segments[idx];
         if (a && b && a.start <= start && b.start <= end) {
-          matches.push({a, b, start, end, decoded});
+          matches.push({a, b, start, end, decoded: match.decoded});
         }
       }
       offset += line.length + 1;
