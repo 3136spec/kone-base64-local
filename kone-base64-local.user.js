@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Kone Base64 Local
 // @namespace    https://github.com/3136spec
-// @version      1.0.1
-// @description  Preview Base64 text on kone.gg locally, without opening decoded links.
+// @version      1.1.0
+// @description  Decode Base64 in place on kone.gg and link valid HTTPS URLs.
 // @match        https://kone.gg/*
 // @run-at       document-idle
 // @noframes
@@ -15,7 +15,6 @@
 
   const blocks = 'p,li,div,span,pre,code,blockquote,td';
   const skip = 'a,button,form,textarea,input,select,nav,header,footer,[hidden],[aria-hidden="true"],[contenteditable]:not([contenteditable="false"])';
-  const labels = new WeakMap();
   const owned = new WeakSet();
   const utf8 = new TextDecoder('utf-8', {fatal: true});
 
@@ -42,46 +41,99 @@
     }
   }
 
-  // Preserve rendered line breaks in Kone's rich-text paragraphs.
-  function lineText(nodes) {
-    const inline = 'span,b,strong,i,em,u,s,strike,mark,small,sub,sup,code';
-    function read(node) {
-      if (node.nodeType === Node.TEXT_NODE) return node.data;
-      if (node.nodeType === Node.COMMENT_NODE) return '';
-      if (!(node instanceof Element) || owned.has(node)) return '';
-      if (node.matches(skip)) return '\uFFFD';
-      if (node.tagName === 'BR') return '\n';
-      if (!node.matches(inline)) return '\uFFFD';
-      return Array.from(node.childNodes, read).join('');
-    }
-    return Array.from(nodes, read).join('');
-  }
 
   const richBlock = '.tiptap p,.tiptap li,.tiptap pre,.tiptap blockquote,.tiptap td';
+  const inline = 'span,b,strong,i,em,u,s,strike,mark,small,sub,sup,code';
+
+  // Track rendered text back to the original nodes; mutate only matching ranges.
+  function collect(el, rich) {
+    let value = '';
+    const segments = [];
+    function visit(node, depth) {
+      if (value.length > 65536) return;
+      if (node.nodeType === Node.COMMENT_NODE) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (node.data) segments.push({node, start: value.length, end: value.length + node.data.length});
+        value += node.data;
+        return;
+      }
+      if (!(node instanceof Element) || owned.has(node) || node.matches(skip)) {
+        value += '\uFFFD';
+        return;
+      }
+      if (rich && node.tagName === 'BR') {
+        value += '\n';
+      } else if (rich && depth < 24 && node.matches(inline)) {
+        for (const child of node.childNodes) visit(child, depth + 1);
+      } else {
+        value += '\uFFFD';
+      }
+    }
+    for (const child of el.childNodes) visit(child, 0);
+    return {value, segments};
+  }
+
+  function httpsURL(value) {
+    const trimmed = value.trim();
+    if (!/^https:\/\/[^/]/i.test(trimmed) || /[\s\\\p{C}]/u.test(trimmed)) return null;
+    try {
+      const url = new URL(trimmed);
+      return url.protocol === 'https:' && url.hostname && !url.username && !url.password ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function replacement(value) {
+    const url = httpsURL(value);
+    const node = document.createElement(url ? 'a' : 'span');
+    node.setAttribute('dir', 'auto');
+    node.style.overflowWrap = 'anywhere';
+    node.style.whiteSpace = 'pre-wrap';
+    if (url) {
+      node.href = url.href;
+      node.target = '_blank';
+      node.rel = 'noopener noreferrer';
+      node.style.textDecoration = 'underline';
+    }
+    node.textContent = url ? value.trim() : value;
+    owned.add(node);
+    return node;
+  }
+
   function annotate(el) {
-    if (!el.isConnected || !el.matches(blocks) || owned.has(el)) return;
-    const old = labels.get(el);
-    const nodes = Array.from(el.childNodes).filter(n => n !== old?.badge);
+    if (!el.isConnected || !el.matches(blocks) || owned.has(el) || el.closest(skip)) return;
     const paragraph = el.closest(richBlock);
-    const original = el.closest(skip) || (paragraph && paragraph !== el) ? '' :
-      paragraph ? lineText(nodes) :
-        nodes.every(n => n.nodeType === Node.TEXT_NODE || n.nodeType === Node.COMMENT_NODE) ?
-          nodes.map(n => n.nodeType === Node.TEXT_NODE ? n.data : '').join('') : '';
-    if (old?.original === original && old.badge.parentNode === el) return;
-    old?.badge.remove();
-    labels.delete(el);
-    if (!original || original.length > 65536) return;
-    const decoded = original.split(/\r?\n/).map(decode).filter(Boolean);
-    if (!decoded.length) return;
-    const badge = document.createElement('span');
-    badge.dataset.koneBase64Preview = '';
-    badge.style.cssText = 'display:block;margin:.3em 0;padding:.25em .5em;border-inline-start:3px solid currentColor;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate';
-    badge.setAttribute('dir', 'auto');
-    // The output is intentionally text, never HTML or an automatic link.
-    badge.textContent = 'Base64: ' + decoded.join('\n');
-    owned.add(badge);
-    labels.set(el, {badge, original});
-    el.append(badge);
+    if (paragraph && paragraph !== el) return;
+    const {value, segments} = collect(el, !!paragraph);
+    if (!value || value.length > 65536) return;
+    const matches = [];
+    let offset = 0;
+    let idx = 0;
+    for (const line of value.split('\n')) {
+      const trimmed = line.trim();
+      const decoded = trimmed ? decode(trimmed) : '';
+      if (decoded) {
+        const start = offset + line.indexOf(trimmed);
+        const end = start + trimmed.length - 1;
+        while (idx < segments.length && segments[idx].end <= start) idx++;
+        const a = segments[idx];
+        while (idx < segments.length && segments[idx].end <= end) idx++;
+        const b = segments[idx];
+        if (a && b && a.start <= start && b.start <= end) {
+          matches.push({a, b, start, end, decoded});
+        }
+      }
+      offset += line.length + 1;
+    }
+    // Work from the end so offsets for earlier lines remain usable.
+    for (const {a, b, start, end, decoded} of matches.reverse()) {
+      const range = document.createRange();
+      range.setStart(a.node, start - a.start);
+      range.setEnd(b.node, end - b.start + 1);
+      range.deleteContents();
+      range.insertNode(replacement(decoded));
+    }
   }
 
   function scan(el) {
@@ -93,16 +145,15 @@
   if (!document.body) return;
   scan(document.body);
   new MutationObserver(records => {
+    const candidates = new Set();
+    const added = new Set();
     for (const record of records) {
-      if (record.type === 'characterData') {
-        const parent = record.target.parentElement;
-        if (parent && !owned.has(parent)) annotate(parent.closest(richBlock) ?? parent);
-      } else if (record.target instanceof Element && !owned.has(record.target)) {
-        const changes = [...record.addedNodes, ...record.removedNodes];
-        if (changes.length && changes.every(n => owned.has(n))) continue;
-        annotate(record.target.closest(richBlock) ?? record.target);
-        for (const node of record.addedNodes) scan(node);
-      }
+      const target = record.type === 'characterData' ? record.target.parentElement : record.target;
+      if (!(target instanceof Element) || owned.has(target)) continue;
+      candidates.add(target.closest(richBlock) ?? target);
+      if (record.type === 'childList') for (const node of record.addedNodes) added.add(node);
     }
+    for (const target of candidates) annotate(target);
+    for (const node of added) scan(node);
   }).observe(document.body, {childList: true, characterData: true, subtree: true});
 })();
