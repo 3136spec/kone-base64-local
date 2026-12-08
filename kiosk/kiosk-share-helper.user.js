@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Kiosk Share Helper (local)
 // @namespace    local.kiosk-share-helper
-// @version      1.1.0
+// @version      1.1.1
 // @description  Fill a locally saved common password or open an explicitly registered share.
-// @match        https://kio.ac/c/*
+// @match        https://kio.ac/*
 // @noframes
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/3136spec/kone-base64-local/main/kiosk/kiosk-share-helper.user.js
@@ -16,46 +16,53 @@
 
 (() => {
   'use strict';
-  if (window.top !== window || location.origin !== 'https://kio.ac' ||
-      !/^\/c\/[A-Za-z0-9_-]+\/?$/.test(location.pathname)) return;
-  const path = () => location.pathname.replace(/\/$/, '');
-  const startedAt = path();
-  const key = 'share:' + startedAt;
+  if (window.top !== window || location.origin !== 'https://kio.ac') return;
+  const path = () => /^\/c\/[A-Za-z0-9_-]+\/?$/.test(location.pathname) ?
+    location.pathname.replace(/\/$/, '') : null;
   const commonKey = 'common-share-password';
-  let sharePassword = GM_getValue(key, '');
-  let commonPassword = GM_getValue(commonKey, '');
+  let activePath = null;
   let prepared = null;
   let submitted = false;
-  const dismissed = new WeakSet();
+  let dismissed = new WeakSet();
+  let queued = false;
+
+  function schedule() {
+    if (queued) return;
+    queued = true;
+    setTimeout(() => { queued = false; step(); }, 30);
+  }
 
   GM_registerMenuCommand('이 링크의 비밀번호 저장 및 열기', () => {
-    if (path() !== startedAt) return;
+    const current = path();
+    if (!current) return;
     const value = prompt('이 Kiosk 링크에만 사용할 비밀번호를 입력하세요.');
-    if (!value) return;
-    GM_setValue(key, value);
-    sharePassword = value;
+    if (!value || path() !== current) return;
+    GM_setValue('share:' + current, value);
     prepared = null;
     submitted = false;
-    step();
+    schedule();
   });
   GM_registerMenuCommand('이 링크의 비밀번호 삭제', () => {
-    GM_deleteValue(key);
-    sharePassword = '';
+    const current = path();
+    if (!current) return;
+    GM_deleteValue('share:' + current);
     prepared = null;
   });
-
   GM_registerMenuCommand('공유 페이지 공통 비밀번호 설정', () => {
-    if (path() !== startedAt) return;
     const value = prompt('공유 페이지에서 자동 입력할 공통 비밀번호를 입력하세요.');
     if (!value) return;
     GM_setValue(commonKey, value);
-    commonPassword = value;
     prepared = null;
-    step();
+    schedule();
   });
   GM_registerMenuCommand('공유 페이지 공통 비밀번호 삭제', () => {
     GM_deleteValue(commonKey);
-    commonPassword = '';
+    prepared = null;
+  });
+  GM_registerMenuCommand('공통 비밀번호 상태 확인', () => {
+    const saved = Boolean(GM_getValue(commonKey, ''));
+    alert(saved ? '공통 비밀번호가 저장되어 있어요.' : '공통 비밀번호가 저장되어 있지 않아요.');
+    if (saved) { prepared = null; schedule(); }
   });
 
   function dialog(label) {
@@ -78,8 +85,17 @@
   }
 
   function step() {
-    const password = sharePassword || commonPassword;
-    if (!password || submitted || path() !== startedAt) return;
+    const current = path();
+    if (current !== activePath) {
+      activePath = current;
+      prepared = null;
+      submitted = false;
+      dismissed = new WeakSet();
+    }
+    if (!current || submitted) return;
+    const sharePassword = GM_getValue('share:' + current, '');
+    const password = sharePassword || GM_getValue(commonKey, '');
+    if (!password) return;
     const notice = dialog('애드블록 감지됨');
     if (notice) {
       const button = confirmButton(notice);
@@ -111,8 +127,12 @@
     }
   }
 
-  const observer = new MutationObserver(step);
+  const observer = new MutationObserver(schedule);
   observer.observe(document.body, {subtree:true,childList:true,characterData:true,attributes:true,
     attributeFilter:['disabled','aria-disabled','aria-hidden','data-state','hidden','inert']});
-  step();
+  window.addEventListener('pageshow', schedule);
+  window.addEventListener('popstate', schedule);
+  window.addEventListener('focus', schedule);
+  window.navigation?.addEventListener('navigatesuccess', schedule);
+  schedule();
 })();
